@@ -1,0 +1,170 @@
+name: ZN-M2 OpenWrt 25.12 NSS
+on:
+  workflow_dispatch:
+    inputs:
+      publish_release:
+        description: 校验通过后发布 GitHub Release
+        type: boolean
+        default: false
+      release_tag:
+        description: 发布标签（留空自动生成）
+        type: string
+        default: ''
+      enable_ccache:
+        description: Use a 3 GB compiler cache
+        type: boolean
+        default: true
+      build_imagebuilder:
+        description: Build and archive ImageBuilder
+        type: boolean
+        default: false
+permissions:
+  contents: read
+concurrency: zn-m2-build
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 330
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Prepare standard Linux runner
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends build-essential clang flex bison g++ gawk gcc-multilib g++-multilib gettext git libncurses-dev libssl-dev python3-setuptools rsync swig unzip zlib1g-dev file wget curl libelf-dev libfuse-dev libtool libgmp-dev libmpc-dev libmpfr-dev python3-pyelftools python3-dev device-tree-compiler squashfs-tools libyaml-dev libdeflate-dev jq zstd
+          df -h .
+      - name: Resolve pinned sources
+        id: sources
+        env:
+          ENABLE_CCACHE: ${{ inputs.enable_ccache }}
+          BUILD_IMAGEBUILDER: ${{ inputs.build_imagebuilder }}
+        run: |
+          bash scripts/prepare-build.sh 2>&1 | tee prepare.log
+          source config/sources.lock
+          echo "rev=$OPENWRT_REV" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: openwrt/dl
+          key: zn-m2-dl-${{ hashFiles('config/*.lock','config/zn-m2.diffconfig') }}
+          restore-keys: zn-m2-dl-
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
+        if: inputs.enable_ccache
+        with:
+          path: openwrt/.ccache
+          key: zn-m2-ccache-v1-${{ runner.os }}-${{ steps.sources.outputs.rev }}-${{ hashFiles('config/*.lock','config/zn-m2.diffconfig') }}-${{ inputs.build_imagebuilder }}
+          restore-keys: |
+            zn-m2-ccache-v1-${{ runner.os }}-${{ steps.sources.outputs.rev }}-
+            zn-m2-ccache-v1-${{ runner.os }}-
+      - name: Limit compiler cache
+        if: inputs.enable_ccache
+        run: |
+          sudo apt-get install -y --no-install-recommends ccache
+          export CCACHE_DIR="$GITHUB_WORKSPACE/openwrt/.ccache"
+          echo "CCACHE_DIR=$CCACHE_DIR" >> "$GITHUB_ENV"
+          echo "CCACHE_MAXSIZE=3G" >> "$GITHUB_ENV"
+          ccache -M 3G
+      - name: Download sources
+        run: |
+          make -C openwrt download -j8 2>&1 | tee download.log || make -C openwrt download -j2 V=s 2>&1 | tee -a download.log
+      - name: Build
+        run: |
+          cd openwrt
+          make -j"$(($(nproc)+1))" 2>&1 | tee ../build.log || make -j1 V=s 2>&1 | tee -a ../build.log
+      - name: Compiler cache statistics
+        if: always() && inputs.enable_ccache && env.CCACHE_DIR != ''
+        run: |
+          ccache -c
+          ccache -s
+      - name: Collect ImageBuilder
+        if: inputs.build_imagebuilder
+        run: |
+          mkdir imagebuilder
+          cp openwrt/bin/targets/qualcommax/ipq60xx/*-imagebuilder-*.tar.zst imagebuilder/
+          (cd imagebuilder && sha256sum *.tar.zst > SHA256SUMS.txt)
+      - name: Collect images and evidence
+        run: |
+          set -x
+          out=openwrt/bin/targets/qualcommax/ipq60xx
+          mkdir candidate
+          cp "$out"/*zn_m2*factory.ubi "$out"/*zn_m2*sysupgrade.bin "$out"/*.manifest "$out"/profiles.json effective.diffconfig config/*.lock candidate/
+          cp openwrt/.config candidate/build.config
+          root=$(find openwrt/build_dir/target-* -maxdepth 1 -name root-qualcommax -type d | head -1)
+          test -n "$root"
+          sha256sum "$root/usr/bin/gecoosac" > candidate/ac-installed.sha256
+          test -x "$root/etc/init.d/gecoosac"
+          test -d "$root/etc/gecoosac"
+          test -f "$root/etc/config/upnpd"
+          grep -Eq 'option enabled[[:space:]]+0' "$root/etc/config/upnpd"
+          test -z "$(cut -d: -f2 "$root/etc/shadow" | head -1)" || grep -Eq '^root:[!*]+:' "$root/etc/shadow"
+          cp "$root/usr/bin/gecoosac" /tmp/ac-source
+          source config/sources.lock
+          echo "$AC_HASH  /tmp/ac-source" | sha256sum -c -
+          readelf -h /tmp/ac-source | grep AArch64
+          if grep -aFq 'UPX!' /tmp/ac-source; then exit 1; fi
+          find openwrt/bin -name '*gecoosac*.apk' -print > candidate/ac-packages.txt
+          grep -q '/gecoosac-' candidate/ac-packages.txt
+          find "$root/etc/rc.d" -name 'S*' -printf '%f\n' | sort > candidate/startup.txt
+          find "$root/etc/uci-defaults" -type f -printf '%f\n' | sort > candidate/firstboot.txt
+          (cd candidate && sha256sum * > SHA256SUMS.txt)
+          if grep -Eq '^S[0-9]+(samba4|ttyd|gecoosac|miniupnpd)$' candidate/startup.txt; then exit 1; fi
+          test -x "$root/usr/sbin/smbd"
+          test -f "$root/usr/share/luci/menu.d/luci-app-argon-config.json"
+          grep -Fq 'luci.main.mediaurlbase=/luci-static/argon' "$root/etc/uci-defaults/30_luci-theme-argon"
+          grep -Fq "option enable '0'" "$root/etc/config/ttyd"
+      - name: Verify candidate
+        run: bash scripts/phase2-offline-verify.sh candidate
+      - name: Preserve diagnostics
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: zn-m2-run-${{ github.run_number }}
+          path: |
+            candidate/
+            imagebuilder/
+            effective.diffconfig
+            *.log
+          retention-days: 7
+  release:
+    needs: build
+    if: success() && inputs.publish_release
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: read
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ inputs.release_tag }}
+    steps:
+      - name: Publish verified firmware
+        shell: bash
+        run: |
+          set -eu
+          tag=${TAG:-v25.12-r3-$(date -u +%Y%m%d)-$GITHUB_RUN_NUMBER}
+          git check-ref-format "refs/tags/$tag"
+          [[ $tag != -* ]]
+          gh run download "$GITHUB_RUN_ID" -n "zn-m2-run-$GITHUB_RUN_NUMBER" -D bundle
+          cd bundle/candidate
+          sha256sum -c SHA256SUMS.txt
+          {
+            echo '## 兆能 ZN-M2 · OpenWrt 25.12 NSS'
+            echo 'IPQ6018 · AArch64 · qualcommax/ipq60xx · Linux 6.12.122'
+            echo
+            echo '纯有线主路由，含集客 AC、Argon 3.2.3 和 USB 支持，无本机 Wi-Fi。'
+            echo 'uHTTPd 已修复 [GHSA-788h-w5m4-j5xv](https://github.com/openwrt/uhttpd/security/advisories/GHSA-788h-w5m4-j5xv)（93b05e0b）。'
+            echo
+            echo '**刷前确认** 512 MB 及以上内存、96.5 MiB 大分区 U-Boot。请先备份全分区，单独保存 ART。'
+            echo '仅在引导器明确支持该 UBI 格式时使用 factory.ubi。兼容系统升级使用 sysupgrade.bin。'
+            echo
+            echo "[构建记录及可选 ImageBuilder]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID)"
+            echo '### SHA256'
+            echo '```text'
+            cat SHA256SUMS.txt
+            echo '```'
+          } > ../notes.md
+          gh release create "$tag" --target "$GITHUB_SHA" --title "ZN-M2 · $tag" --notes-file ../notes.md ./*
